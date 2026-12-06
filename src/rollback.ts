@@ -456,6 +456,18 @@ export function restoreSim(state: GameState, snap: SimSnapshot): void {
   setSimModuleState(snap.mod);
 }
 
+/** Re-run one step per input frame. Historical hit-stop only consumed display
+ *  time and no input, so fast-forward it between replayed frames. Leave any
+ *  new freeze on the final frame for the live loop to present. */
+export function replayToFrame(state: GameState, frontier: number, step: () => void): number {
+  const depth = frontier - state.frame;
+  for (let i = 0; i < depth; i++) {
+    state.hitStopSteps = 0;
+    step();
+  }
+  return depth;
+}
+
 // ── Snapshot ring over the rollback window ───────────────────────────────────
 // Frame-keyed like InputLog: a parallel `frameOf` guard rejects a stale slot
 // after the ring wraps, so `get`/`has` return only genuine matches.

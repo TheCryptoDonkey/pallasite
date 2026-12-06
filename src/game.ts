@@ -3979,8 +3979,9 @@ export function updateGame(s: GameState): void {
     s.flash = Math.max(0, s.flash - dt * 3);
   }
 
-  // Snapshot the world state for the death replay buffer (no-op outside 'playing').
-  recordReplaySnapshot(s, now);
+  // Deathmatch skips the death replay, so avoid cloning its arena on each
+  // live or re-simulated recording tick.
+  if (!deathmatch) recordReplaySnapshot(s, now);
   // 1Hz score-pacing sample for the kind 30763 ghost replay.
   recordGhostSample(s);
 

@@ -30,6 +30,17 @@ pnpm test:sign-queue
 pnpm test:score-recovery
 ```
 
+To exercise four-player rollback in Chrome with GPU acceleration, run:
+
+```bash
+pnpm test:deathmatch:soak --browser=4 --broker=4 --browserDuration=14000 --delay=35 --jitter=40 --loss=2 --rollback=1 --minSimHz=45 --gpu
+```
+
+The local broker delays forwarded inputs by 35 ms plus up to 40 ms of jitter
+and discards 2% of eligible first forwards. Run on an otherwise quiet machine.
+The soak checks combat, simulation rate and agreement on shared confirmed
+frames. It reports rollback time and remote corrections in world pixels.
+
 `pnpm build` typechecks and emits the static app into `dist/`. It uses the committed Signet Login bundle by default; set `SIGNET_LOGIN_SYNC_LOCAL=1 pnpm build` only when intentionally testing a sibling Signet Login build.
 
 `pnpm test:arcade` uses that production build to check a signed arcade launch

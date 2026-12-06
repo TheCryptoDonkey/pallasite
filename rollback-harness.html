@@ -22,11 +22,11 @@
 // canary uses. Math.random is never reset, so the cosmetic pools we deliberately
 // omit from snapshots cannot leak into a pass.
 import {
-  makeInitialState, startGame, updateGame, tryActivateShield, tryHyperspace,
+  makeInitialState, startGame, updateGame, hitStop, tryActivateShield, tryHyperspace,
   getEntityIdCounter, setEntityIdCounter, getSimModuleState, setSimModuleState,
 } from '/src/game.ts';
 import { getRngState, setRngState } from '/src/seed.ts';
-import { snapshotSim, restoreSim, SnapshotRing } from '/src/rollback.ts';
+import { replayToFrame, snapshotSim, restoreSim, SnapshotRing } from '/src/rollback.ts';
 import { hashState, serializeForCanary } from '/src/peer-canary.ts';
 import { setRenderMode } from '/src/render.ts';
 
@@ -188,6 +188,29 @@ try {
     if (!ring.restoreTo(s, newest)) failures.push('A5 restoreTo(newest) returned false');
     else if (hashState(s) !== frameHash.get(newest)) failures.push('A5 restoreTo(newest) hash mismatch (' + hashState(s) + ' vs ' + frameHash.get(newest) + ')');
     if (ring.restoreTo(s, newest - RING_CAP)) failures.push('A5 restoreTo(evicted) unexpectedly succeeded');
+  }
+
+  // A6: Replaying a tick must skip historical freezes and preserve a live one.
+  {
+    const s = cleanStateAt(50);
+    hitStop(s, 340);
+    const snapshot = snapshotSim(s);
+    const frontier = s.frame + 12;
+    function play() {
+      stepSim(s, s.frame);
+      if (s.frame === frontier - 4 || s.frame === frontier) hitStop(s, 160);
+    }
+    while (s.frame < frontier) {
+      while (s.hitStopSteps > 0) updateGame(s);
+      play();
+    }
+    const expectedHash = hashState(s);
+    const expectedFreeze = s.hitStopSteps;
+    restoreSim(s, snapshot);
+    const depth = replayToFrame(s, frontier, play);
+    if (depth !== 12 || s.frame !== frontier) failures.push('A6 rollback did not reach the live frontier');
+    if (s.hitStopSteps !== expectedFreeze || expectedFreeze <= 0) failures.push('A6 lost live hit-stop');
+    if (hashState(s) !== expectedHash) failures.push('A6 hit-stop catch-up differs from the original play');
   }
 
   const ms = Math.round(performance.now() - t0);
