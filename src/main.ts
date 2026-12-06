@@ -33,7 +33,7 @@ import { getQualityPreference, setQualityPreference } from './visual-style.js';
 import { checkForUpdate, querySwVersion } from './version.js';
 import { InputLog, samplePlayerInput, encodePlayerInput, decodePlayerInput, applyPlayerInput, localEdges, ensureLocalEdges, EMPTY_INPUT, isPeerActive, setPeerActive } from './netcode.js';
 import { hashState, PEER_HASH_PERIOD, serializeForCanary } from './peer-canary.js';
-import { SnapshotRing, restoreSim } from './rollback.js';
+import { SnapshotRing, replayToFrame, restoreSim } from './rollback.js';
 import { WebSocketPeer, SpectatorPeer, type HumanSlotConfig, type Peer, type PeerSlot } from './peer.js';
 import type { DeathmatchRules, GameState, PowerUpType } from './types.js';
 import { DOWN_DOUBLE_TAP_WINDOW_MS, WORLD_W, WORLD_H, POWERUP_CONFIG, POWERUP_RADIUS, POWERUP_TTL_MS, COIN_RADIUS, COIN_TTL_MS } from './types.js';
@@ -487,6 +487,8 @@ interface PeerPerfSummary {
 const peerPerfRaf: PeerPerfRing = { values: new Float64Array(PEER_PERF_RING_SIZE), head: 0, count: 0 };
 const peerPerfSim: PeerPerfRing = { values: new Float64Array(PEER_PERF_RING_SIZE), head: 0, count: 0 };
 const peerPerfRender: PeerPerfRing = { values: new Float64Array(PEER_PERF_RING_SIZE), head: 0, count: 0 };
+const peerPerfRollback: PeerPerfRing = { values: new Float64Array(PEER_PERF_RING_SIZE), head: 0, count: 0 };
+const peerPerfCorrection: PeerPerfRing = { values: new Float64Array(PEER_PERF_RING_SIZE), head: 0, count: 0 };
 const peerPerfStartedAt = performance.now();
 let peerPerfLockstepBlockedTicks = 0;
 let peerPerfCatchupTicks = 0;
@@ -572,6 +574,9 @@ function browserPerfSnapshot(): unknown {
       avgDepth: rollbackCount > 0 ? Number((rollbackDepthTotal / rollbackCount).toFixed(2)) : 0,
       maxDepth: rollbackMaxDepth,
       resimSteps: rollbackResimSteps,
+      resimMs: peerPerfSummary(peerPerfRollback),
+      correctionPx: peerPerfSummary(peerPerfCorrection),
+      recentConfirmedHashes: Array.from(localCanaryHashes.entries()).slice(-16),
       predictedCells: predictedCellCount,
       mispredicts: mispredictCount,
       mispredictRate: predictedCellCount > 0 ? Number((mispredictCount / predictedCellCount).toFixed(4)) : 0,
@@ -655,6 +660,11 @@ const ROLLBACK_LOCAL_DELAY = mpParams.get('localDelay') === '1' ? 1 : 0;
  *  rollback target is always still resident. */
 const ROLLBACK_WINDOW = 14;
 const ROLLBACK_RING_CAP = 16;
+/** Put the last eight inputs on the wire again once per eight new frames.
+ *  The replay payload also carries the current frame, so it can repair a
+ *  relay drop before the prediction window runs out, without waiting for
+ *  the other player to hit the window or changing the broker protocol. */
+const ROLLBACK_HISTORY_INTERVAL = 8;
 /** Edge bits (hyperspaceEdge=5, shieldEdge=6) are one-frame rising-edge pulses;
  *  a held prediction must clear them or it would re-fire warp/shield every
  *  predicted frame. */
@@ -767,6 +777,8 @@ function exitMultiplayerUrlSession(): void {
   rollbackResimSteps = 0;
   mispredictCount = 0;
   predictedCellCount = 0;
+  peerPerfRollback.head = peerPerfRollback.count = 0;
+  peerPerfCorrection.head = peerPerfCorrection.count = 0;
   for (let i = 0; i < localKeys.length; i++) {
     localKeys[i] = {};
     localHeading[i] = null;
@@ -931,10 +943,10 @@ function resendPeerInputRange(fromFrame: number, throughFrame: number, now: numb
   if (!peer || !inputLog || throughFrame < 0) return;
   if (now - lastPeerResendAt < PEER_RESEND_INTERVAL_MS) return;
   lastPeerResendAt = now;
-  sendPeerInputHistory(peer, inputLog, fromFrame, throughFrame);
+  resendPeerInputHistory(peer, inputLog, fromFrame, throughFrame);
 }
 
-function sendPeerInputHistory(transport: Peer, log: InputLog, fromFrame: number, throughFrame: number): void {
+function sendPeerInputHistory(transport: Peer, log: InputLog, fromFrame: number, throughFrame: number): number {
   const from = Math.max(0, fromFrame);
   let sent = 0;
   // Replay every locally owned slot. Split at holes to preserve frame numbers.
@@ -954,6 +966,11 @@ function sendPeerInputHistory(transport: Peer, log: InputLog, fromFrame: number,
     }
     transport.sendHistory(base, inputs, slot);
   }
+  return sent;
+}
+
+function resendPeerInputHistory(transport: Peer, log: InputLog, fromFrame: number, throughFrame: number): void {
+  const sent = sendPeerInputHistory(transport, log, fromFrame, throughFrame);
   if (sent > 0) {
     peerResendCount++;
     peerResendFrameCount += sent;
@@ -1050,8 +1067,12 @@ function recordDesyncHistory(appliedInputs?: ReadonlyArray<number>): void {
  *  periods. Shared by the live frame and the rollback re-sim so they can never
  *  diverge. Local input is read from the log (already sampled this frame); this
  *  does NOT re-sample. */
-function rollbackSimulateStep(appliedSink: number[] | null): void {
+function rollbackSimulateStep(appliedSink: number[] | null, confirmedFrame = -1): void {
   if (!inputLog || !rollbackRing) return;
+  if (state.hitStopSteps > 0) {
+    updateGame(state);
+    return;
+  }
   const appliedForHistory = appliedSink ?? (desyncHuntEnabled ? [] : null);
   for (let i = 0; i < state.players.length; i++) {
     const rf = rollbackReadFrame(i);
@@ -1075,7 +1096,9 @@ function rollbackSimulateStep(appliedSink: number[] | null): void {
     }
   }
   updateGame(state);
-  rollbackRing.capture(state);
+  // Inputs through the confirmed frame are final. A future mismatch can
+  // only restore the boundary immediately after it or a later snapshot.
+  if (state.frame > confirmedFrame) rollbackRing.capture(state);
   recordDesyncHistory(appliedForHistory ?? undefined);
   if (state.frame > 0 && (state.frame % PEER_HASH_PERIOD) === 0) {
     pendingHashes.set(state.frame, hashState(state));
@@ -1085,7 +1108,7 @@ function rollbackSimulateStep(appliedSink: number[] | null): void {
 /** Restore to the earliest mispredicted frame and re-simulate forward to the
  *  live frontier, re-applying real inputs where present and re-predicting where
  *  still absent. Bounded by the rollback window. */
-function rollbackTo(targetFrame: number): void {
+function rollbackTo(targetFrame: number, confirmedFrame: number): void {
   if (!rollbackRing) return;
   const snap = rollbackRing.get(targetFrame);
   if (!snap) {
@@ -1095,12 +1118,27 @@ function rollbackTo(targetFrame: number): void {
     console.warn(`[rollback] snapshot for frame ${targetFrame} evicted; skipping`);
     return;
   }
+  const startedAt = performance.now();
+  const previousShips = state.players.map(player => player.ship);
   const frontier = state.frame;
+  const previousHitStop = rollbackRing.get(frontier)?.state.hitStopSteps ?? 0;
+  const observedFreeze = Math.max(0, previousHitStop - state.hitStopSteps);
   restoreSim(state, snap);   // state.frame === targetFrame
-  let depth = 0;
-  while (state.frame < frontier && depth <= ROLLBACK_WINDOW + 2) {
-    rollbackSimulateStep(null);
-    depth++;
+  const depth = replayToFrame(state, frontier, () => rollbackSimulateStep(null, confirmedFrame));
+  // The ring and canary preserve the canonical post-tick freeze. The live
+  // loop only needs to present the part the player hasn't already seen.
+  state.hitStopSteps = Math.max(0, state.hitStopSteps - observedFreeze);
+  recordPeerPerfSample(peerPerfRollback, performance.now() - startedAt);
+  for (let slot = 0; slot < state.players.length; slot++) {
+    if (localOwnedSlots.includes(slot)) continue;
+    const previous = previousShips[slot];
+    const current = state.players[slot].ship;
+    if (!previous?.alive || !current.alive || previous.lastHyperspaceAt !== current.lastHyperspaceAt) continue;
+    const dx = Math.abs(previous.pos.x - current.pos.x);
+    const dy = Math.abs(previous.pos.y - current.pos.y);
+    const distance = deathmatchActive() ? Math.hypot(dx, dy)
+      : Math.hypot(Math.min(dx, Math.abs(WORLD_W - dx)), Math.min(dy, Math.abs(WORLD_H - dy)));
+    recordPeerPerfSample(peerPerfCorrection, distance);
   }
   rollbackCount++;
   rollbackResimSteps += depth;
@@ -2162,7 +2200,9 @@ function loop(now: number): void {
         // Single-slot peers keep the existing consecutive-frame batching path.
         // Multi-slot booths send every locally-owned slot for THIS sim frame in
         // one payload, which cuts wire packet count without adding input delay.
-        if (localFrameSends.length === 1) {
+        if (rollbackActive && state.frame % ROLLBACK_HISTORY_INTERVAL === 0) {
+          sendPeerInputHistory(peer, inputLog, state.frame - ROLLBACK_HISTORY_INTERVAL, state.frame);
+        } else if (localFrameSends.length === 1) {
           const only = localFrameSends[0];
           peer.sendFrame(state.frame, only.input, localOwnedSlots.length > 1 ? only.slot : undefined);
         } else if (peer.sendFrameSet) {
@@ -2220,7 +2260,7 @@ function loop(now: number): void {
         // has a restore point (the per-step capture only records AFTER updateGame).
         if (rollbackRing.newestFrame() < 0) rollbackRing.capture(state);
         // Re-simulate from the earliest mispredicted frame to the live frontier.
-        if (rollbackTarget >= 0) rollbackTo(rollbackTarget);
+        if (rollbackTarget >= 0) rollbackTo(rollbackTarget, confirmed);
         // Window bound: never predict more than ROLLBACK_WINDOW frames past the
         // confirmed frontier — keeps every rollback target resident in the ring.
         // On overrun, fall back to the Phase-1 stall (wait for the slow peer).
@@ -2315,10 +2355,10 @@ function loop(now: number): void {
     // state EVERY frame so the test runner can find the exact frame
     // (not just the nearest canary period) where peers first diverge.
     // Memory bound to a ring so even long runs don't blow up.
-    if (!rollbackAdvanced && desyncHuntEnabled && peerActive && (peer || spectator) && state.frame > 0) {
+    if (!rollbackActive && desyncHuntEnabled && peerActive && (peer || spectator) && state.frame > 0) {
       recordDesyncHistory(appliedThisStep);
     }
-    if (!rollbackAdvanced && peerActive && peer && !spectator && state.frame > 0 && (state.frame % PEER_HASH_PERIOD) === 0) {
+    if (!rollbackActive && peerActive && peer && !spectator && state.frame > 0 && (state.frame % PEER_HASH_PERIOD) === 0) {
       const h = hashState(state);
       localCanaryHashes.set(state.frame, h);
       peer.sendHash(state.frame, h);
@@ -2898,7 +2938,7 @@ async function boot(): Promise<void> {
         const last = Math.max(...localOwnedSlots.map(slot => log.latest(slot)));
         if (last < 0) return;
         const from = Math.max(0, last - PEER_STALL_DISCONNECT_FRAMES);
-        sendPeerInputHistory(peer, log, from, last);
+        resendPeerInputHistory(peer, log, from, last);
         // eslint-disable-next-line no-console
         console.log(`[duel] reconnected; replayed local frames ${from}..${last}`);
       });

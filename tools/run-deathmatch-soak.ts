@@ -52,6 +52,8 @@ const BROKER_RATE_HZ = intArg('brokerRate', 60, 5, 60);
 const BROKER_BATCH_SIZE = intArg('brokerBatch', 4, 1, 16);
 const FORWARD_DELAY_MS = intArg('delay', 60, 0, 1_000);
 const FORWARD_JITTER_MS = intArg('jitter', 120, 0, 2_000);
+const FORWARD_LOSS_PCT = intArg('loss', 0, 0, 100);
+const MIN_SIM_HZ = intArg('minSimHz', 0, 0, 60);
 // -1 (default) uses the game's normal delay selection. Pass --inputDelay=N
 // to measure lockstep with a fixed delay.
 const INPUT_DELAY_FRAMES = intArg('inputDelay', -1, -1, 60);
@@ -82,6 +84,7 @@ function startBroker(): ChildProcess {
       HOST: '127.0.0.1',
       PEER_FORWARD_DELAY_MS: String(FORWARD_DELAY_MS),
       PEER_FORWARD_JITTER_MS: String(FORWARD_JITTER_MS),
+      PEER_FORWARD_LOSS_PCT: String(FORWARD_LOSS_PCT),
     },
   });
   p.stdout?.on('data', (chunk: Buffer) => { const s = chunk.toString(); if (s.trim()) process.stderr.write(`[broker] ${s}`); });
@@ -120,6 +123,7 @@ interface BrokerMetrics {
     forwarded?: number;
     forwardedBytes?: number;
     droppedBufferedAmount?: number;
+    simulatedDrops?: number;
     maxBufferedAmountObserved?: number;
     forwardLatencyMs?: { p50?: number; p95?: number; p99?: number; max?: number };
   };
@@ -159,6 +163,7 @@ function printBrokerMetrics(label: string, after: BrokerMetrics | null, before: 
     + ` forwarded=${fmtMetric(metricDelta(after.peer?.forwarded, before?.peer?.forwarded), after.peer?.forwarded)}`
     + ` bytes=${fmtMetric(bytes, after.peer?.forwardedBytes)}`
     + ` drops=${fmtMetric(metricDelta(after.peer?.droppedBufferedAmount, before?.peer?.droppedBufferedAmount), after.peer?.droppedBufferedAmount)}`
+    + ` simulatedDrops=${fmtMetric(metricDelta(after.peer?.simulatedDrops, before?.peer?.simulatedDrops), after.peer?.simulatedDrops)}`
     + ` latency p50/p95/p99=${latency?.p50 ?? '-'}/${latency?.p95 ?? '-'}/${latency?.p99 ?? '-'}ms max=${latency?.max ?? '-'}ms`
     + ` configuredDelay=${configuredDelay}ms`
     + ` cpu=${after.process?.cpuRecentPercent ?? '-'}% rss=${rssMb}MB`
@@ -197,6 +202,7 @@ interface BrowserProbe {
   players: number;
   aiPlayers: number;
   inputCounts: number[];
+  shotsFired: number[];
   wireCounters: {
     sentFrameCount: number;
     recvFrameCount: number;
@@ -254,6 +260,9 @@ interface BrowserPerfProbe {
     avgDepth?: number;
     maxDepth?: number;
     resimSteps?: number;
+    resimMs?: PerfSummaryProbe;
+    correctionPx?: PerfSummaryProbe;
+    recentConfirmedHashes?: [number, number][];
     predictedCells?: number;
     mispredicts?: number;
     mispredictRate?: number;
@@ -308,6 +317,7 @@ async function probeBrowser(page: Page, players: number): Promise<BrowserProbe> 
       players: Array.isArray(s?.players) ? s.players.length : 0,
       aiPlayers: Array.isArray(s?.players) ? s.players.filter((p: any) => p?.ai === true).length : -1,
       inputCounts: counts,
+      shotsFired: s?.players?.map((player: any) => Number(player.runStats?.bulletsFired ?? 0)) ?? [],
       wireCounters,
       peerDebug: typeof peerDebugFn === 'function' ? peerDebugFn() : null,
       browserPerf: typeof browserPerfFn === 'function' ? browserPerfFn() : null,
@@ -328,6 +338,8 @@ function browserPerfLine(perf: BrowserPerfProbe | null): string {
     + ` delay=${perf.lockstep?.inputDelay ?? '-'}f(neg${perf.lockstep?.negotiatedInputDelay ?? '-'})`
     + (perf.rollback?.active
       ? ` rb=on/${perf.rollback.rollbacks ?? 0}rb,d${perf.rollback.avgDepth ?? 0}/${perf.rollback.maxDepth ?? 0},mis${((perf.rollback.mispredictRate ?? 0) * 100).toFixed(1)}%,lag${perf.rollback.confirmedLagFrames ?? 0}`
+        + ` replay=${fmtMs(perf.rollback.resimMs?.p95)}/${fmtMs(perf.rollback.resimMs?.p99)}/${fmtMs(perf.rollback.resimMs?.max)}ms`
+        + ` correction=${fmtMs(perf.rollback.correctionPx?.p95)}/${fmtMs(perf.rollback.correctionPx?.max)}px`
       : '')
     + ` long=${perf.longTask?.count ?? 0}/${fmtMs(perf.longTask?.maxMs)}ms`
     + ` lag=${perf.workerMainLagFrames ?? 0}`;
@@ -392,13 +404,15 @@ async function driveBrowserInputs(pages: Page[], durationMs: number): Promise<vo
   // predictions MISS and the rollback re-sim path is actually exercised. A
   // constant held key would always predict correctly (zero rollbacks). The
   // confirmed-frame canary must still hold — desync is hard-asserted afterwards.
+  const steering = ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowUp'];
   const startAt = Date.now();
   const held: (string | null)[] = pages.map(() => null);
+  await Promise.all(pages.map(page => page.keyboard.down('Space')));
   let tick = 0;
   while (Date.now() - startAt < durationMs) {
     await Promise.all(pages.map(async (page, i) => {
       if (held[i]) await page.keyboard.up(held[i]!).catch(() => undefined);
-      const next = keys[(i + tick) % keys.length];
+      const next = steering[(i + tick) % steering.length];
       await page.keyboard.down(next).catch(() => undefined);
       held[i] = next;
     }));
@@ -406,14 +420,17 @@ async function driveBrowserInputs(pages: Page[], durationMs: number): Promise<vo
     await wait(140);
   }
   await Promise.all(pages.map((page, i) => (held[i] ? page.keyboard.up(held[i]!).catch(() => undefined) : Promise.resolve())));
+  await Promise.all(pages.map(page => page.keyboard.up('Space')));
 }
 
 async function runBrowserCase(browser: Browser, players: number): Promise<void> {
-  const session = `dm${players}-${randomBytes(4).toString('hex')}`;
+  // The game derives its seed from this session. Each soak owns its broker,
+  // so a fixed session makes the rollback arena repeatable across runs.
+  const session = ROLLBACK ? `dm${players}-rollback-soak` : `dm${players}-${randomBytes(4).toString('hex')}`;
   const pages: Page[] = [];
   const contexts: import('playwright').BrowserContext[] = [];
   const metricsBefore = await fetchBrokerMetrics();
-  process.stdout.write(`\n[browser ${players}P] session=${session} delay=${FORWARD_DELAY_MS}+${FORWARD_JITTER_MS}ms inputDelay=${FORCED_INPUT_DELAY ? INPUT_DELAY_FRAMES + 'f' : 'adapt'} rollback=${ROLLBACK ? 'on' : 'off'}\n`);
+  process.stdout.write(`\n[browser ${players}P] session=${session} delay=${FORWARD_DELAY_MS}+${FORWARD_JITTER_MS}ms loss=${FORWARD_LOSS_PCT}% inputDelay=${FORCED_INPUT_DELAY ? INPUT_DELAY_FRAMES + 'f' : 'adapt'} rollback=${ROLLBACK ? 'on' : 'off'}\n`);
 
   for (let slot = 0; slot < players; slot++) {
     const ctx = await primeContext(browser);
@@ -439,16 +456,20 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
     { timeout: 45_000 },
   )));
 
+  const startFrames = await Promise.all(pages.map(page => page.evaluate(() => Number((window as any).__pallasiteState.frame))));
+  const startedAt = performance.now();
   await driveBrowserInputs(pages, BROWSER_DURATION_MS);
   await wait(Math.max(800, FORWARD_DELAY_MS + FORWARD_JITTER_MS + 400));
 
   const probes = await Promise.all(pages.map((page) => probeBrowser(page, players)));
+  const elapsedSeconds = (performance.now() - startedAt) / 1_000;
   const frames = probes.map((p) => p.frame);
   const minFrame = Math.min(...frames);
   const maxFrame = Math.max(...frames);
 
   for (let i = 0; i < probes.length; i++) {
     const p = probes[i];
+    const simHz = (p.frame - startFrames[i]) / elapsedSeconds;
     const c = p.wireCounters;
     const wire = c
       ? ` wire=${c.wsSentFrameCount}/${c.wsSentFramePayloadCount} recv=${c.wsRecvFrameCount}/${c.wsRecvFramePayloadCount} binary=${c.binaryFramesActive ? 'yes' : 'no'} buf=${c.bufferedAmount}`
@@ -456,7 +477,7 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
     const debug = p.peerDebug
       ? ` debug=maxStall${p.peerDebug.maxStallFrames ?? '-'}f resends=${p.peerDebug.resendCount ?? '-'}/${p.peerDebug.resendFrameCount ?? '-'} gap=${p.peerDebug.localRemoteFrameGap ?? '-'}`
       : ' debug=-';
-    process.stdout.write(`  P${i + 1}: frame=${p.frame} phase=${p.phase} stall=${p.stall ?? '-'} desync=${p.desync} inputs=${p.inputCounts.join('/')}${wire}${debug}${browserPerfLine(p.browserPerf)}\n`);
+    process.stdout.write(`  P${i + 1}: frame=${p.frame} simHz=${simHz.toFixed(1)} phase=${p.phase} stall=${p.stall ?? '-'} desync=${p.desync} inputs=${p.inputCounts.join('/')} shots=${p.shotsFired.join('/')}${wire}${debug}${browserPerfLine(p.browserPerf)}\n`);
     if (!p.peerActive) throw new Error(`${players}P P${i + 1} peer inactive`);
     if (p.phase !== 'playing') throw new Error(`${players}P P${i + 1} phase=${p.phase}`);
     if (p.players !== players) throw new Error(`${players}P P${i + 1} player count=${p.players}`);
@@ -464,6 +485,7 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
     if (p.stall) throw new Error(`${players}P P${i + 1} stalled`);
     if (p.desync) throw new Error(`${players}P P${i + 1} desynced`);
     if (p.frame < 120) throw new Error(`${players}P P${i + 1} did not advance enough`);
+    if (simHz < MIN_SIM_HZ) throw new Error(`${players}P P${i + 1} advanced at ${simHz.toFixed(1)}Hz, below the ${MIN_SIM_HZ}Hz gate`);
     if (p.inputCounts.some((count) => count < 80)) throw new Error(`${players}P P${i + 1} sparse input log: ${p.inputCounts.join('/')}`);
     if (players > 2) {
       if (!c) throw new Error(`${players}P P${i + 1} missing wire counters`);
@@ -481,9 +503,27 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
   if (ROLLBACK && probes.every(probe => !probe.browserPerf?.rollback?.rollbacks)) {
     throw new Error(`${players}P rollback was active but no input mispredictions were corrected`);
   }
+  if (ROLLBACK) {
+    if (probes.some((probe, slot) => (probe.shotsFired[slot] ?? 0) < 4)) {
+      throw new Error(`${players}P rollback soak did not exercise combat for every player`);
+    }
+    const histories = probes.map(probe => new Map(probe.browserPerf?.rollback?.recentConfirmedHashes));
+    const shared = Array.from(histories[0].keys()).filter(frame => histories.every(history => history.has(frame)));
+    if (shared.length < 2) throw new Error(`${players}P compared fewer than two shared confirmed frames`);
+    for (const frame of shared) {
+      const expected = histories[0].get(frame);
+      if (histories.some(history => history.get(frame) !== expected)) {
+        throw new Error(`${players}P disagreed at confirmed frame ${frame}`);
+      }
+    }
+    process.stdout.write(`  confirmed hashes match on ${shared.length} frames through ${shared.at(-1)}\n`);
+  }
 
   for (const ctx of contexts) await ctx.close().catch(() => undefined);
-  printBrokerMetrics(`browser ${players}P`, await fetchBrokerMetrics(), metricsBefore);
+  const metricsAfter = await fetchBrokerMetrics();
+  const simulatedDrops = metricDelta(metricsAfter?.peer?.simulatedDrops, metricsBefore?.peer?.simulatedDrops);
+  if (FORWARD_LOSS_PCT > 0 && !simulatedDrops) throw new Error(`${players}P soak did not exercise input loss`);
+  printBrokerMetrics(`browser ${players}P`, metricsAfter, metricsBefore);
   process.stdout.write(`[browser ${players}P] PASS frameSpread=${maxFrame - minFrame}\n`);
 }
 

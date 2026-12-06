@@ -155,10 +155,10 @@ const RESUME_TOKEN_RE = /^[a-f0-9]{64}$/;
  *  buffer is above this. Lockstep payloads are ~50 bytes; this only fires
  *  on a stuck or much-slower peer. */
 const PEER_BACKPRESSURE_BYTES = parseInt(process.env.PEER_BACKPRESSURE_BYTES ?? '65536', 10);
-/** Optional deterministic forward delay for local soak tests. Production
- *  leaves both at zero, so the relay still forwards immediately. */
+/** Optional deterministic forward shaping for local soak tests. */
 const PEER_FORWARD_DELAY_MS = Math.max(0, parseInt(process.env.PEER_FORWARD_DELAY_MS ?? '0', 10) || 0);
 const PEER_FORWARD_JITTER_MS = Math.max(0, parseInt(process.env.PEER_FORWARD_JITTER_MS ?? '0', 10) || 0);
+const PEER_FORWARD_LOSS_PCT = Math.max(0, Math.min(100, parseInt(process.env.PEER_FORWARD_LOSS_PCT ?? '0', 10) || 0));
 /** Per peer-mode session, how many recent `frame` messages per player to buffer
  *  for replay to late-joining peerwatchers. Each message is ~50 bytes;
  *  the default covers ~25s of history for any configured session size.
@@ -193,6 +193,7 @@ const REMOVED_ROLES = new Set(['publish', 'subscribe', 'peerwatch']);
 /** Counter for backpressure-dropped peer messages. Surfaced via the
  *  process log on shutdown; not exposed on the wire. */
 let peerDropped = 0;
+let peerSimulatedDrops = 0;
 let peerForwardAttempts = 0;
 let peerForwardSent = 0;
 let peerForwardUnavailable = 0;
@@ -623,6 +624,7 @@ function metricsSnapshot() {
     peer: {
       configuredForwardDelayMs: PEER_FORWARD_DELAY_MS,
       configuredForwardJitterMs: PEER_FORWARD_JITTER_MS,
+      simulatedDrops: peerSimulatedDrops,
       forwardAttempts: peerForwardAttempts,
       forwarded: peerForwardSent,
       forwardUnavailable: peerForwardUnavailable,
@@ -749,6 +751,21 @@ function peerForwardDelayMs(msg, fromSlot, toSlot) {
   const to = Number.isFinite(Number(toSlot)) ? Math.max(0, Math.floor(Number(toSlot))) : 0;
   const h = (Math.imul(frame + 1, 1103515245) ^ Math.imul(from + 3, 2654435761) ^ Math.imul(to + 7, 1597334677)) >>> 0;
   return PEER_FORWARD_DELAY_MS + (h % (PEER_FORWARD_JITTER_MS + 1));
+}
+
+function simulatePeerDrop(msg, from, to, target) {
+  if (!PEER_FORWARD_LOSS_PCT || msg.type === 'hash') return false;
+  const frame = peerFrameLatestFrame(msg);
+  // Drop first delivery of selected live payloads, including rolling history.
+  // Retransmitting an older payload is a fresh chance to fill the hole.
+  const latestBySource = (target._peerSimulatedLatestBySource ??= new Map());
+  if (frame <= (latestBySource.get(from) ?? -1)) return false;
+  latestBySource.set(from, frame);
+  if (frame < 30) return false;
+  const sample = (Math.imul(frame + 1, 747796405) ^ Math.imul(from + 3, 2891336453) ^ Math.imul(to + 7, 277803737)) >>> 0;
+  if (sample % 100 >= PEER_FORWARD_LOSS_PCT) return false;
+  peerSimulatedDrops++;
+  return true;
 }
 
 function peerFramePayloadCount(msg) {
@@ -926,6 +943,7 @@ function attachPeer(slot, session, ws) {
         // and any socket already sent this frame (multi-slot owners).
         if (!target || target === ws || forwarded.has(target)) continue;
         forwarded.add(target);
+        if (simulatePeerDrop(msg, ws._peerSlot, i, target)) continue;
         sendPeerPayload(target, peerPayloadForTarget(target, payload, msg), peerForwardDelayMs(msg, ws._peerSlot, i));
       }
       // Buffer frames (only — not hashes) so a late-joining human peer can
