@@ -931,19 +931,28 @@ function resendPeerInputRange(fromFrame: number, throughFrame: number, now: numb
   if (!peer || !inputLog || throughFrame < 0) return;
   if (now - lastPeerResendAt < PEER_RESEND_INTERVAL_MS) return;
   lastPeerResendAt = now;
+  sendPeerInputHistory(peer, inputLog, fromFrame, throughFrame);
+}
+
+function sendPeerInputHistory(transport: Peer, log: InputLog, fromFrame: number, throughFrame: number): void {
   const from = Math.max(0, fromFrame);
-  const multi = localOwnedSlots.length > 1;
   let sent = 0;
-  for (let f = from; f <= throughFrame; f++) {
-    // Resend every slot this machine owns, tagged — a multi-slot booth must
-    // resend its co-pilot's slot too, or that slot stalls under packet loss.
-    for (const slot of localOwnedSlots) {
-      const encoded = inputLog.get(f, slot);
+  // Replay every locally owned slot. Split at holes to preserve frame numbers.
+  for (const slot of localOwnedSlots) {
+    let base = from;
+    let inputs: number[] = [];
+    for (let f = from; f <= throughFrame; f++) {
+      const encoded = log.get(f, slot);
       if (encoded >= 0) {
-        peer.sendFrame(f, encoded, multi ? slot : undefined);
+        inputs.push(encoded);
         sent++;
+      } else {
+        transport.sendHistory(base, inputs, slot);
+        base = f + 1;
+        inputs = [];
       }
     }
+    transport.sendHistory(base, inputs, slot);
   }
   if (sent > 0) {
     peerResendCount++;
@@ -2879,19 +2888,17 @@ async function boot(): Promise<void> {
       // negotiation await is carefully kept clear of is unaffected here too.
       resolveRollbackActive();
       // Replay hook: after a successful reconnect (NOT the initial connect),
-      // re-send our local slot's most recent input frames so the partner
+      // re-send the most recent inputs for our local slots so the partner
       // can backfill the input log over the drop. The remote does the same
       // for us. Sized to the disconnect threshold so even a near-fatal
       // drop is recoverable if the socket comes back.
       peer.setOnReconnected?.(() => {
-        if (!peer || !inputLog) return;
-        const last = inputLog.latest(mpSlot);
+        const log = inputLog;
+        if (!peer || !log) return;
+        const last = Math.max(...localOwnedSlots.map(slot => log.latest(slot)));
         if (last < 0) return;
         const from = Math.max(0, last - PEER_STALL_DISCONNECT_FRAMES);
-        for (let f = from; f <= last; f++) {
-          const encoded = inputLog.get(f, mpSlot);
-          if (encoded >= 0) peer.sendFrame(f, encoded);
-        }
+        sendPeerInputHistory(peer, log, from, last);
         // eslint-disable-next-line no-console
         console.log(`[duel] reconnected; replayed local frames ${from}..${last}`);
       });

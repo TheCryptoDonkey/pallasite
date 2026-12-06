@@ -92,6 +92,8 @@ export interface Peer {
   /** Buffer-and-send the local input for the given frame. `slot` overrides the
    *  bound local slot — a booth owning several slots sends one per slot. */
   sendFrame(frame: number, encoded: number, slot?: number): void;
+  /** Immediately replay consecutive inputs for one locally owned slot. */
+  sendHistory(base: number, inputs: number[], slot: number): void;
   /** Send several slot-tagged inputs for one sim frame as one wire payload. */
   sendFrameSet?(frame: number, entries: Array<{ slot: number; input: number }>): void;
   /** Send a periodic state hash for desync detection. */
@@ -199,6 +201,10 @@ export class LoopbackPeer implements Peer {
 
   sendFrame(frame: number, encoded: number, slot?: number): void {
     if (this.partner) this.partner.receiveFromPartner({ frame, slot: slot ?? this.localSlot, input: encoded });
+  }
+
+  sendHistory(base: number, inputs: number[], slot: number): void {
+    inputs.forEach((input, offset) => this.sendFrame(base + offset, input, slot));
   }
 
   sendHash(frame: number, hash: number): void {
@@ -551,6 +557,13 @@ export class WebSocketPeer implements Peer {
     });
     this.sentFrameCount += entries.length;
     this.lastSendFrame = frame;
+  }
+
+  sendHistory(base: number, inputs: number[], slot: number): void {
+    if (!this.worker || inputs.length === 0) return;
+    this.worker.postMessage({ kind: 'send-history', base, inputs, slot });
+    this.sentFrameCount += inputs.length;
+    this.lastSendFrame = base + inputs.length - 1;
   }
 
   sendHash(frame: number, hash: number): void {
@@ -1006,6 +1019,14 @@ function buildPeerWorkerSource(): string {
       } else if (msg.kind === 'send-frame-set') {
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         sendFrameSet(msg.frame, msg.entries);
+      } else if (msg.kind === 'send-history') {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        flushFrameBatch();
+        // Match controller-policy's framesPerMessage limit on the broker.
+        var maxFrames = 32;
+        for (var offset = 0; offset < msg.inputs.length; offset += maxFrames) {
+          sendFrameGroupForSlot(msg.slot, msg.base + offset, msg.inputs.slice(offset, offset + maxFrames));
+        }
       } else if (msg.kind === 'send-hash') {
         flushFrameBatch();
         if (!ws || ws.readyState !== WebSocket.OPEN) return;

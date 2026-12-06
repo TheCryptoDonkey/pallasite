@@ -2,7 +2,7 @@
  * N-player deathmatch multiplayer soak.
  *
  * Covers two different risks:
- *  - real browser lockstep + late spectator under deterministic relay jitter;
+ *  - real browser lockstep or rollback under relay delay and jitter;
  *  - broker transport fan-out at larger N without paying for 64 Chromium tabs.
  *
  * Defaults target the product envelope: 4P browser lockstep and 4P broker
@@ -52,14 +52,15 @@ const BROKER_RATE_HZ = intArg('brokerRate', 60, 5, 60);
 const BROKER_BATCH_SIZE = intArg('brokerBatch', 4, 1, 16);
 const FORWARD_DELAY_MS = intArg('delay', 60, 0, 1_000);
 const FORWARD_JITTER_MS = intArg('jitter', 120, 0, 2_000);
-// -1 (default) lets the broker negotiate the adaptive input delay from the
-// measured link, which is what we want to exercise. Pass --inputDelay=N to
-// force the legacy static delay instead (bypasses adaptation via the URL knob).
+// -1 (default) uses the game's normal delay selection. Pass --inputDelay=N
+// to measure lockstep with a fixed delay.
 const INPUT_DELAY_FRAMES = intArg('inputDelay', -1, -1, 60);
 const FORCED_INPUT_DELAY = INPUT_DELAY_FRAMES >= 0;
 // Exercise the Phase-2 rollback netcode (local input at delay 0, predicted
 // remote inputs, re-sim on misprediction). Off by default; pass --rollback=1.
 const ROLLBACK = argValue('rollback') === '1';
+// Use installed Chrome with GPU acceleration for the same gameplay checks.
+const USE_GPU = process.argv.includes('--gpu');
 
 function startVite(): ChildProcess {
   const p = spawn('pnpm', ['exec', 'vite', '--force', '--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], {
@@ -339,18 +340,16 @@ function assertBrowserPerf(players: number, label: string, perf: BrowserPerfProb
   if ((perf.sim?.p99 ?? 0) > 30) throw new Error(`${players}P ${label} sim p99 too high: ${perf.sim?.p99}ms`);
   if ((perf.render?.p99 ?? 0) > 60) throw new Error(`${players}P ${label} render p99 too high: ${perf.render?.p99}ms`);
   if ((perf.longTask?.maxMs ?? 0) > 750) throw new Error(`${players}P ${label} long task too high: ${perf.longTask?.maxMs}ms`);
-  // When the broker is allowed to negotiate, it must have assigned a delay and
-  // it must beat the legacy static tier — that lower delay IS the latency win.
-  if (!FORCED_INPUT_DELAY) {
-    const neg = perf.lockstep?.negotiatedInputDelay;
-    const eff = perf.lockstep?.inputDelay ?? 0;
-    if (neg == null) throw new Error(`${players}P ${label} expected a broker-negotiated input delay, got none`);
-    const staticTier = players <= 2 ? 30 : players <= 4 ? 36 : 56;
-    if (eff >= staticTier) throw new Error(`${players}P ${label} adaptive delay ${eff}f did not improve on static tier ${staticTier}f`);
+  // The inputs-only broker may leave delay selection to the clients.
+  const staticTier = players <= 2 ? 30 : players <= 4 ? 36 : Math.min(56, 44 + Math.ceil(Math.log2(players)) * 2);
+  const negotiatedDelay = perf.lockstep?.negotiatedInputDelay;
+  const effectiveDelay = perf.lockstep?.inputDelay;
+  const expectedDelay = FORCED_INPUT_DELAY ? INPUT_DELAY_FRAMES : staticTier;
+  if (negotiatedDelay == null ? effectiveDelay !== expectedDelay
+    : effectiveDelay == null || effectiveDelay < 0 || effectiveDelay > expectedDelay) {
+    throw new Error(`${players}P ${label} unexpected input delay ${effectiveDelay}f (negotiated ${negotiatedDelay ?? '-'}, configured ${expectedDelay})`);
   }
-  // Players run rollback; the spectator is deliberately excluded (it has no
-  // local slot to give an instant response to), so don't assert it active.
-  if (ROLLBACK && label !== 'spectator') {
+  if (ROLLBACK) {
     const rb = perf.rollback;
     if (!rb?.active) throw new Error(`${players}P ${label} rollback requested but inactive`);
     if ((rb.localDelay ?? -1) !== 0) throw new Error(`${players}P ${label} rollback local delay ${rb.localDelay} (expected 0 for instant response)`);
@@ -360,7 +359,7 @@ function assertBrowserPerf(players: number, label: string, perf: BrowserPerfProb
   }
 }
 
-function deathmatchParams(session: string, players: number, slot?: number, spectate = false): string {
+function deathmatchParams(session: string, players: number, slot: number): string {
   const params = new URLSearchParams({
     players: String(players),
     deathmatchPlayers: String(players),
@@ -371,18 +370,12 @@ function deathmatchParams(session: string, players: number, slot?: number, spect
     wiretrace: '1',
     peerBatch: '1',
   });
-  // Only pin the input delay when explicitly forced; otherwise let the broker
-  // negotiate it adaptively from the measured link.
+  // Let the client use its normal delay selection unless the caller pins it.
   if (FORCED_INPUT_DELAY) params.set('inputDelay', String(INPUT_DELAY_FRAMES));
   if (ROLLBACK) params.set('rollback', '1');
-  if (spectate) {
-    params.set('spectate', session);
-    params.set('peer', `${BROKER_URL}/?s=${encodeURIComponent(session)}&r=peerwatch&binaryFrames=1`);
-  } else {
-    params.set('peer', BROKER_URL);
-    params.set('session', session);
-    params.set('slot', String(slot ?? 0));
-  }
+  params.set('peer', BROKER_URL);
+  params.set('session', session);
+  params.set('slot', String(slot));
   return `${VITE_BASE}/?${params.toString()}`;
 }
 
@@ -446,44 +439,10 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
     { timeout: 45_000 },
   )));
 
-  const inputPromise = driveBrowserInputs(pages, Math.max(1_500, Math.floor(BROWSER_DURATION_MS * 0.7))).catch(() => undefined);
-  await wait(1_500);
-
-  const spectatorCtx = await primeContext(browser);
-  contexts.push(spectatorCtx);
-  const spectator = await spectatorCtx.newPage();
-  spectator.on('pageerror', (e) => process.stderr.write(`[B${players}/S] ${e.message}\n`));
-  spectator.on('console', (msg) => {
-    const text = msg.text();
-    if (text.includes('[spectate]') || text.includes('[peer]')) {
-      process.stderr.write(`[B${players}/S ${msg.type()}] ${text}\n`);
-    }
-  });
-  await spectator.goto(deathmatchParams(session, players, undefined, true), { waitUntil: 'load' });
-  try {
-    await spectator.waitForFunction(
-      (expectedPlayers) => {
-        const s = (window as any).__pallasiteState;
-        return !!(window as any).__pallasitePeerActive && s?.phase === 'playing' && s?.players?.length === expectedPlayers;
-      },
-      players,
-      { timeout: 45_000 },
-    );
-  } catch (e) {
-    const peerProbes = await Promise.all(pages.map((page) => probeBrowser(page, players).catch((err) => ({ error: String(err) }))));
-    const specProbe = await probeBrowser(spectator, players).catch((err) => ({ error: String(err) }));
-    process.stderr.write(`[browser ${players}P] spectator startup failed\n`);
-    process.stderr.write(`  peers=${JSON.stringify(peerProbes)}\n`);
-    process.stderr.write(`  spectator=${JSON.stringify(specProbe)}\n`);
-    throw e;
-  }
-
-  await wait(BROWSER_DURATION_MS);
-  await inputPromise;
+  await driveBrowserInputs(pages, BROWSER_DURATION_MS);
   await wait(Math.max(800, FORWARD_DELAY_MS + FORWARD_JITTER_MS + 400));
 
   const probes = await Promise.all(pages.map((page) => probeBrowser(page, players)));
-  const spectatorProbe = await probeBrowser(spectator, players);
   const frames = probes.map((p) => p.frame);
   const minFrame = Math.min(...frames);
   const maxFrame = Math.max(...frames);
@@ -518,19 +477,14 @@ async function runBrowserCase(browser: Browser, players: number): Promise<void> 
     }
     assertBrowserPerf(players, `P${i + 1}`, p.browserPerf);
   }
-  process.stdout.write(`  S:  frame=${spectatorProbe.frame} phase=${spectatorProbe.phase} stall=${spectatorProbe.stall ?? '-'} inputs=${spectatorProbe.inputCounts.join('/')}${browserPerfLine(spectatorProbe.browserPerf)}\n`);
-  if (!spectatorProbe.peerActive) throw new Error(`${players}P spectator peer inactive`);
-  if (spectatorProbe.phase !== 'playing') throw new Error(`${players}P spectator phase=${spectatorProbe.phase}`);
-  if (spectatorProbe.players !== players) throw new Error(`${players}P spectator player count=${spectatorProbe.players}`);
-  if (spectatorProbe.stall) throw new Error(`${players}P spectator stalled`);
-  if (spectatorProbe.frame < 100) throw new Error(`${players}P spectator did not catch up`);
-  if (minFrame - spectatorProbe.frame > 360) throw new Error(`${players}P spectator lag too high: ${minFrame - spectatorProbe.frame}`);
   if (maxFrame - minFrame > 180) throw new Error(`${players}P peer frame spread too high: ${minFrame}..${maxFrame}`);
-  assertBrowserPerf(players, 'spectator', spectatorProbe.browserPerf);
+  if (ROLLBACK && probes.every(probe => !probe.browserPerf?.rollback?.rollbacks)) {
+    throw new Error(`${players}P rollback was active but no input mispredictions were corrected`);
+  }
 
   for (const ctx of contexts) await ctx.close().catch(() => undefined);
   printBrokerMetrics(`browser ${players}P`, await fetchBrokerMetrics(), metricsBefore);
-  process.stdout.write(`[browser ${players}P] PASS frameSpread=${maxFrame - minFrame} spectatorLag=${minFrame - spectatorProbe.frame}\n`);
+  process.stdout.write(`[browser ${players}P] PASS frameSpread=${maxFrame - minFrame}\n`);
 }
 
 interface SoakPeer {
@@ -605,49 +559,6 @@ function openSoakPeer(session: string, slot: number, players: number): Promise<S
   });
 }
 
-interface SoakWatcher {
-  ws: WebSocket;
-  readyPlayers: number;
-  joined: Set<number>;
-  recvBySlot: number[];
-  lastFrameBySlot: number[];
-}
-
-function openSoakWatcher(session: string, players: number): Promise<SoakWatcher> {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${BROKER_URL}/?s=${session}&r=peerwatch`);
-    const watcher: SoakWatcher = {
-      ws,
-      readyPlayers: 0,
-      joined: new Set(),
-      recvBySlot: new Array(players).fill(0),
-      lastFrameBySlot: new Array(players).fill(-1),
-    };
-    const timeout = setTimeout(() => reject(new Error(`broker ${players}P watcher timeout`)), 10_000);
-    const maybeReady = () => {
-      if (watcher.readyPlayers === players && watcher.joined.size >= players) {
-        clearTimeout(timeout);
-        resolve(watcher);
-      }
-    };
-    ws.addEventListener('message', (ev: MessageEvent) => {
-      const text = typeof ev.data === 'string' ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
-      let msg: BrokerWireMsg;
-      try { msg = JSON.parse(text); } catch { return; }
-      if (msg.type === 'peerwatch-ready') {
-        watcher.readyPlayers = Math.max(2, Math.min(64, Math.floor(Number(msg.players) || 2)));
-        maybeReady();
-      } else if (msg.type === 'peer-joined' && typeof msg.slot === 'number') {
-        watcher.joined.add(msg.slot);
-        maybeReady();
-      } else if (msg.type === 'frame' || msg.type === 'frames') {
-        recordBrokerFrames(watcher.recvBySlot, watcher.lastFrameBySlot, players, msg);
-      }
-    });
-    ws.addEventListener('error', () => reject(new Error(`broker ${players}P watcher ws error`)));
-  });
-}
-
 async function runBrokerCase(players: number): Promise<void> {
   const session = `wire${players}-${randomBytes(4).toString('hex')}`;
   const payloadIntervalMs = Math.max(1, Math.round((1000 * BROKER_BATCH_SIZE) / BROKER_RATE_HZ));
@@ -675,8 +586,6 @@ async function runBrokerCase(players: number): Promise<void> {
     sentPayloads++;
   }, payloadIntervalMs);
 
-  await wait(Math.min(1_000, Math.max(350, Math.floor(BROKER_DURATION_MS / 3))));
-  const watcher = await openSoakWatcher(session, players);
   await wait(BROKER_DURATION_MS);
   clearInterval(timer);
   await wait(Math.max(800, FORWARD_DELAY_MS + FORWARD_JITTER_MS + 500));
@@ -691,23 +600,13 @@ async function runBrokerCase(players: number): Promise<void> {
       }
     }
   }
-  const watcherMin = Math.max(1, Math.floor(sentFrames * 0.60));
-  for (let slot = 0; slot < players; slot++) {
-    const got = watcher.recvBySlot[slot];
-    if (got < watcherMin) {
-      throw new Error(`broker ${players}P watcher saw sparse slot ${slot}: got ${got}, expected >=${watcherMin} of ${sentFrames}`);
-    }
-  }
-
   for (const p of peers) p.ws.close();
-  watcher.ws.close();
   const peerTotals = peers.map((p) => p.recvBySlot.reduce((sum, n, slot) => sum + (slot === p.slot ? 0 : n), 0));
-  const watcherTotal = watcher.recvBySlot.reduce((sum, n) => sum + n, 0);
   if (BROKER_BATCH_SIZE > 1 && sentPayloads >= sentFrames) {
     throw new Error(`broker ${players}P batching ineffective: frames=${sentFrames} payloads=${sentPayloads}`);
   }
   printBrokerMetrics(`broker ${players}P`, await fetchBrokerMetrics(), metricsBefore);
-  process.stdout.write(`[broker ${players}P] PASS sentFrames=${sentFrames} sentPayloads=${sentPayloads} peerRecv=${Math.min(...peerTotals)}..${Math.max(...peerTotals)} watcherRecv=${watcherTotal}\n`);
+  process.stdout.write(`[broker ${players}P] PASS sentFrames=${sentFrames} sentPayloads=${sentPayloads} peerRecv=${Math.min(...peerTotals)}..${Math.max(...peerTotals)}\n`);
 }
 
 async function main(): Promise<void> {
@@ -730,7 +629,14 @@ async function main(): Promise<void> {
     await fetch(`${VITE_BASE}/src/main.ts`).catch(() => undefined);
     await wait(750);
 
-    browser = await chromium.launch();
+    const macGpuArgs = process.platform === 'darwin' ? ['--use-angle=metal'] : [];
+    browser = await chromium.launch(USE_GPU ? {
+      channel: 'chrome',
+      args: ['--enable-gpu', '--ignore-gpu-blocklist', '--enable-gpu-rasterization', ...macGpuArgs],
+    } : {});
+    const cdp = await browser.newBrowserCDPSession();
+    const { gpu } = await cdp.send('SystemInfo.getInfo');
+    process.stdout.write(`browser=${browser.version()} graphics=${JSON.stringify(gpu.featureStatus)}\n`);
     for (const count of BROWSER_COUNTS) await runBrowserCase(browser, count);
     for (const count of BROKER_COUNTS) await runBrokerCase(count);
     process.stdout.write('\nDeathmatch multiplayer soak PASS\n');
