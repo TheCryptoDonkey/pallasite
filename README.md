@@ -41,6 +41,16 @@ and discards 2% of eligible first forwards. Run on an otherwise quiet machine.
 The soak checks combat, simulation rate and agreement on shared confirmed
 frames. It reports rollback time and remote corrections in world pixels.
 
+The production smoke check exercises the deployed game and relay with four
+browser clients.
+
+```bash
+pnpm check:prod:multiplayer --only=allhuman4,rollback4 --browserDuration=12000
+```
+
+This exercises lockstep and opt-in rollback. The rollback check compares
+confirmed simulation hashes across all four pilots.
+
 `pnpm build` typechecks and emits the static app into `dist/`. It uses the committed Signet Login bundle by default; set `SIGNET_LOGIN_SYNC_LOCAL=1 pnpm build` only when intentionally testing a sibling Signet Login build.
 
 `pnpm test:arcade` uses that production build to check a signed arcade launch
