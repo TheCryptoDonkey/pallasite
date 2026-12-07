@@ -2197,15 +2197,17 @@ function loop(now: number): void {
         if (peer && sampledThisFrame) localFrameSends.push({ slot: i, input: encoded });
       }
       if (peer && localFrameSends.length > 0) {
-        // Single-slot peers keep the existing consecutive-frame batching path.
-        // Multi-slot booths send every locally-owned slot for THIS sim frame in
-        // one payload, which cuts wire packet count without adding input delay.
-        if (rollbackActive && state.frame % ROLLBACK_HISTORY_INTERVAL === 0) {
+        if (rollbackActive && localOwnedSlots.length === 1 && state.players.length === 4) {
+          // A fresh packet also carries the preceding input so a dropped relay
+          // delivery can be repaired one tick later, without a stall resend.
+          sendPeerInputHistory(peer, inputLog, state.frame - 1, state.frame);
+        } else if (rollbackActive && state.frame % ROLLBACK_HISTORY_INTERVAL === 0) {
           sendPeerInputHistory(peer, inputLog, state.frame - ROLLBACK_HISTORY_INTERVAL, state.frame);
         } else if (localFrameSends.length === 1) {
           const only = localFrameSends[0];
           peer.sendFrame(state.frame, only.input, localOwnedSlots.length > 1 ? only.slot : undefined);
         } else if (peer.sendFrameSet) {
+          // Booths send every locally owned slot for this frame in one payload.
           peer.sendFrameSet(state.frame, localFrameSends);
         } else {
           for (const send of localFrameSends) peer.sendFrame(state.frame, send.input, send.slot);

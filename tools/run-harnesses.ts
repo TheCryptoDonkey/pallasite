@@ -97,7 +97,7 @@ async function runOne(browser: Browser, h: Harness): Promise<Result> {
   let detail = '';
   try {
     await page.waitForFunction(
-      (initial) => document.title !== initial,
+      (initial) => document.title.length > 0 && document.title !== initial,
       h.initialTitle,
       { timeout: HARNESS_TIMEOUT_MS },
     );
