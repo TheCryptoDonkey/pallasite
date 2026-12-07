@@ -644,8 +644,7 @@ const localCanaryHashes = new Map<number, number>();
 let peerDesyncFrame = -1;
 
 // ── Rollback netcode (Phase 2 Stage B) ───────────────────────────────────────
-// Default OFF. When `?rollback=1` and the session qualifies (a real two-human
-// peer link, not spectator, not aiFill, no static ?inputDelay=), the local
+// Default OFF. When `?rollback=1` and an eligible peer link is active, the local
 // player's own input runs at delay 0 (instant ship response) while remote
 // inputs are PREDICTED (repeat-last); a misprediction restores a snapshot and
 // re-simulates forward. The canary is computed on CONFIRMED frames only so a
@@ -658,8 +657,9 @@ const ROLLBACK_LOCAL_DELAY = mpParams.get('localDelay') === '1' ? 1 : 0;
 /** Max frames we predict ahead of the confirmed frontier (and the deepest a
  *  rollback re-sim can reach). Must be < the snapshot ring capacity so the
  *  rollback target is always still resident. */
-const ROLLBACK_WINDOW = 14;
-const ROLLBACK_RING_CAP = 16;
+// Four separate pilots need more headroom for the slowest input stream.
+const ROLLBACK_WINDOW = urlDeathmatchMode && requestedPeerPlayers === 4 && localOwnedSlots.length === 1 ? 18 : 14;
+const ROLLBACK_RING_CAP = ROLLBACK_WINDOW + 2;
 /** Put the last eight inputs on the wire again once per eight new frames.
  *  The replay payload also carries the current frame, so it can repair a
  *  relay drop before the prediction window runs out, without waiting for

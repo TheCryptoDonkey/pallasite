@@ -1,12 +1,13 @@
 /**
  * Production multiplayer smoke for pallasite.app + controller.pallasite.app.
  *
- * Covers real browser lockstep for co-op/deathmatch join flows and a short
+ * Covers real browser lockstep and four-player rollback, plus a short
  * raw WebSocket fan-out probe for the 4-player product target. Higher counts
  * are stress-only and must be requested explicitly with --scale=8,16,64.
  *
  * Run:
  *   pnpm exec tsx tools/check-prod-multiplayer.ts
+ *   pnpm exec tsx tools/check-prod-multiplayer.ts --only=rollback4 --browserDuration=12000
  *   TARGET=https://staging.example BROKER=wss://controller.example pnpm exec tsx tools/check-prod-multiplayer.ts
  */
 
@@ -80,6 +81,7 @@ interface PageProbe {
   aiPlayers: number;
   inputCounts: number[];
   debug: PeerDebugProbe | null;
+  confirmedHashes: Array<[number, number]> | null;
 }
 
 interface ClientPage {
@@ -152,9 +154,8 @@ async function gotoClient(client: ClientPage, url: string): Promise<void> {
   }
 }
 
-function peerUrl(session: string, role = 'peer'): string {
-  const extra = role === 'peerwatch' ? '&binaryFrames=1' : '';
-  return `${BROKER}/?s=${encodeURIComponent(session)}&r=${role}${extra}`;
+function peerUrl(session: string): string {
+  return `${BROKER}/?s=${encodeURIComponent(session)}&r=peer`;
 }
 
 function appUrl(params: Record<string, string | number | boolean | undefined>): string {
@@ -292,7 +293,7 @@ function linkedBoothUrl(session: string, slot: number, localSlots: string): stri
   });
 }
 
-function deathmatchPeerUrl(session: string, slot: number, players: number, opts: { aiFill?: boolean; humanSlots?: string } = {}): string {
+function deathmatchPeerUrl(session: string, slot: number, players: number, opts: { aiFill?: boolean; humanSlots?: string; rollback?: boolean } = {}): string {
   return appUrl({
     peer: BROKER,
     session,
@@ -306,21 +307,9 @@ function deathmatchPeerUrl(session: string, slot: number, players: number, opts:
     wiretrace: 1,
     peerBatch: PEER_BATCH_OVERRIDE === '0' ? undefined : 1,
     inputDelay: INPUT_DELAY_OVERRIDE ?? undefined,
+    rollback: opts.rollback ? 1 : undefined,
     aiFill: opts.aiFill ? 1 : undefined,
     humanSlots: opts.humanSlots,
-  });
-}
-
-function spectateUrl(session: string, players: number, aiFill = false): string {
-  return appUrl({
-    peer: peerUrl(session, 'peerwatch'),
-    spectate: session,
-    players,
-    deathmatchPlayers: players,
-    mode: 'deathmatch',
-    wiretrace: 1,
-    peerBatch: 1,
-    aiFill: aiFill ? 1 : undefined,
   });
 }
 
@@ -329,6 +318,7 @@ async function probe(page: Page, players: number): Promise<PageProbe> {
     const s = (window as any).__pallasiteState;
     const inputProbe = (window as any).__pallasiteInputLogProbe as ((from: number, to: number) => Array<[number, number, number]> | null) | undefined;
     const debug = ((window as any).__pallasitePeerDebug?.() ?? null) as PeerDebugProbe | null;
+    const rollback = (window as any).__pallasiteBrowserPerf?.()?.rollback;
     const counts = new Array(expectedPlayers).fill(0);
     const frame = Math.max(0, Math.floor(Number(s?.frame ?? 0)));
     const rows = inputProbe ? inputProbe(0, Math.min(180, frame)) : null;
@@ -347,6 +337,7 @@ async function probe(page: Page, players: number): Promise<PageProbe> {
       aiPlayers: Array.isArray(s?.players) ? s.players.filter((p: any) => p?.ai === true).length : -1,
       inputCounts: counts,
       debug,
+      confirmedHashes: rollback?.active ? rollback.recentConfirmedHashes ?? null : null,
     };
   }, players);
 }
@@ -394,13 +385,13 @@ function summarise(name: string, probes: PageProbe[], overlaySamples: number): B
   };
 }
 
-function assertBrowserCase(result: BrowserCaseResult, expected: { players: number; ai: number; humanSlots: number[]; spectator?: boolean }): void {
+function assertBrowserCase(result: BrowserCaseResult, expected: { players: number; ai: number; humanSlots: number[] }): void {
   for (let i = 0; i < result.pages.length; i++) {
     const p = result.pages[i];
     if (!p.peerActive) throw new Error(`${result.name} page ${i + 1} peer inactive`);
     if (p.phase !== 'playing') throw new Error(`${result.name} page ${i + 1} phase=${p.phase}`);
     if (p.players !== expected.players) throw new Error(`${result.name} page ${i + 1} players=${p.players}`);
-    if (!expected.spectator && p.aiPlayers !== expected.ai) throw new Error(`${result.name} page ${i + 1} ai=${p.aiPlayers}`);
+    if (p.aiPlayers !== expected.ai) throw new Error(`${result.name} page ${i + 1} ai=${p.aiPlayers}`);
     if (p.stall) throw new Error(`${result.name} page ${i + 1} still showing sync overlay`);
     if (p.desync) throw new Error(`${result.name} page ${i + 1} desynced`);
     if (p.frame < 100) throw new Error(`${result.name} page ${i + 1} frame too low: ${p.frame}`);
@@ -434,14 +425,26 @@ function printBrowserFailure(result: BrowserCaseResult): void {
   process.stderr.write(`[browser] ${result.name} FAIL overlay=${result.overlaySamples} maxStall=${result.maxStallFrames}f gap=${result.maxFrameGap} resends=${result.totalResends}\n${lines.join('\n')}\n`);
 }
 
-async function finishBrowserCase(name: string, clients: ClientPage[], players: number, expectedAi: number, humanSlots: number[]): Promise<BrowserCaseResult> {
-  const inputPromise = driveInputs(clients.filter((c) => !c.label.includes('watch')), Math.floor(BROWSER_DURATION_MS * 0.75));
+async function finishBrowserCase(name: string, clients: ClientPage[], players: number, expectedAi: number, humanSlots: number[], rollback = false): Promise<BrowserCaseResult> {
+  const inputPromise = driveInputs(clients, Math.floor(BROWSER_DURATION_MS * 0.75));
   const overlaySamples = await sampleOverlay(clients, BROWSER_DURATION_MS);
   await inputPromise.catch(() => undefined);
   const probes = await Promise.all(clients.map((client) => probe(client.page, players)));
   const result = summarise(name, probes, overlaySamples);
   try {
     assertBrowserCase(result, { players, ai: expectedAi, humanSlots });
+    if (rollback) {
+      const histories = result.pages.map(page => {
+        if (!page.confirmedHashes) throw new Error(`${name} rollback inactive`);
+        return new Map(page.confirmedHashes);
+      });
+      const shared = [...histories[0]].filter(([frame]) => histories.every(history => history.has(frame)));
+      if (shared.length < 2) throw new Error(`${name} compared fewer than two confirmed frames`);
+      for (const [frame, hash] of shared) {
+        if (histories.some(history => history.get(frame) !== hash)) throw new Error(`${name} diverged at confirmed frame ${frame}`);
+      }
+      process.stdout.write(`    confirmed hashes match on ${shared.length} frames through ${shared.at(-1)?.[0]}\n`);
+    }
   } catch (error) {
     printBrowserFailure(result);
     throw error;
@@ -543,19 +546,16 @@ async function runDeathmatchLate2(browser: Browser): Promise<BrowserCaseResult> 
   }
 }
 
-async function runDeathmatchAllHuman4(browser: Browser): Promise<BrowserCaseResult> {
+async function runDeathmatchAllHuman4(browser: Browser, rollback = false): Promise<BrowserCaseResult> {
   const session = `dm4-${randomBytes(4).toString('hex')}`;
   const clients = await Promise.all(Array.from({ length: 4 }, (_, slot) => newClient(browser, `4P P${slot + 1}`)));
-  const watcher = await newClient(browser, '4P watch');
   try {
-    await Promise.all(clients.map((client, slot) => gotoClient(client, deathmatchPeerUrl(session, slot, 4))));
+    await Promise.all(clients.map((client, slot) => gotoClient(client, deathmatchPeerUrl(session, slot, 4, { rollback }))));
     await Promise.all(clients.map((client) => waitPlaying(client, 4, 0)));
-    await gotoClient(watcher, spectateUrl(session, 4));
-    await waitPlaying(watcher, 4, 0);
-    const all = [...clients, watcher];
-    return await finishBrowserCase('4P deathmatch all-human + watch', all, 4, 0, [0, 1, 2, 3]);
+    const name = rollback ? '4P deathmatch rollback' : '4P deathmatch all-human';
+    return await finishBrowserCase(name, clients, 4, 0, [0, 1, 2, 3], rollback);
   } finally {
-    await closeClients([...clients, watcher]);
+    await closeClients(clients);
   }
 }
 
@@ -673,6 +673,7 @@ async function runBrokerScale(players: number): Promise<void> {
 
 async function main(): Promise<void> {
   const shouldRun = (name: string): boolean => ONLY_CASES.has('all') || ONLY_CASES.has(name);
+  if (ONLY_CASES.has('rollback4') && INPUT_DELAY_OVERRIDE !== null) throw new Error('rollback4 requires automatic input delay selection');
   process.stdout.write(`prod multiplayer smoke target=${TARGET} broker=${BROKER} duration=${BROWSER_DURATION_MS}ms scale=${SCALE_COUNTS.join(',')} only=${Array.from(ONLY_CASES).join(',')}\n`);
   const metricsBefore = await fetchBrokerMetrics();
   const browser = await chromium.launch();
@@ -682,6 +683,7 @@ async function main(): Promise<void> {
     if (shouldRun('prejoined')) await runDeathmatchPrejoined2(browser);
     if (shouldRun('late')) await runDeathmatchLate2(browser);
     if (shouldRun('allhuman4')) await runDeathmatchAllHuman4(browser);
+    if (shouldRun('rollback4') && INPUT_DELAY_OVERRIDE === null) await runDeathmatchAllHuman4(browser, true);
     if (shouldRun('aifill4')) await runDeathmatchAiFill(browser, 4);
     if (ONLY_CASES.has('aifill8')) await runDeathmatchAiFill(browser, 8);
     if (shouldRun('scale')) for (const count of SCALE_COUNTS) await runBrokerScale(count);
