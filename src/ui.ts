@@ -8325,7 +8325,9 @@ function renderSocialActions(parent: HTMLElement, state: GameState): void {
     setStatus('Following…', '#5b9dff');
     try {
       const res = await followUser(session, DEV.pubkey);
-      if (res.alreadyFollowing) {
+      if (res.status === 'unreadable') {
+        setStatus(res.message, '#ff8a3a');
+      } else if (res.alreadyFollowing) {
         setStatus(`Already following ${DEV.name}.`, '#ffd84a');
       } else {
         setStatus(`✓ Followed ${DEV.name} on ${res.publishedTo.length}/${res.publishedTo.length + res.failed.length} relays.`, '#58ff58');

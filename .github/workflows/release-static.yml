@@ -41,6 +41,9 @@ jobs:
       - name: Signing queue account isolation
         run: pnpm test:sign-queue
 
+      - name: Follow list read-before-write safety
+        run: pnpm test:follow-safety
+
       - name: Run harnesses
         run: pnpm test
 
