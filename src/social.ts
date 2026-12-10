@@ -65,8 +65,9 @@ async function publishAll(event: NostrEvent, relays: readonly string[]): Promise
  *
  *   found    a valid matching event arrived (the latest one is returned)
  *   absent   the relay completed the query with EOSE and sent no matching event
- *   unknown  no answer: timeout, socket error or close, CLOSED (including
- *            auth-required), or only malformed events
+ *   refused  the relay sent CLOSED (auth-required, restricted): it declined
+ *            the question, so it counts as neither an answer nor a failure
+ *   unknown  no answer: timeout, socket error or close
  *
  * A relay that sends CLOSED has refused the question, not answered it, so it
  * never counts as `absent`.
@@ -74,6 +75,7 @@ async function publishAll(event: NostrEvent, relays: readonly string[]): Promise
 export type RelayRead =
   | { status: 'found'; event: NostrEvent }
   | { status: 'absent' }
+  | { status: 'refused' }
   | { status: 'unknown' };
 
 /** Verify id and signature so a relay cannot hand us a forged list to republish. */
@@ -94,6 +96,9 @@ function isValidEvent(e: unknown, filter: { kinds?: number[]; authors?: string[]
   }
 }
 
+/** Relays that must agree a list does not exist before we create one. */
+const MIN_ABSENT_RELAYS = 2;
+
 /** Ask one relay for the latest event matching a filter. Never rejects. */
 function queryLatest(url: string, filter: { kinds?: number[]; authors?: string[]; limit?: number }, timeoutMs = 4000): Promise<RelayRead> {
   return new Promise((resolve) => {
@@ -109,15 +114,15 @@ function queryLatest(url: string, filter: { kinds?: number[]; authors?: string[]
     let done = false;
     // An event we already hold is a real answer even if EOSE never arrives;
     // without one, silence is unknown rather than absent.
-    const finish = (eose: boolean): void => {
+    const finish = (how: 'eose' | 'closed' | 'fail'): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       try { ws.close(); } catch { /* ignore */ }
       if (latest) resolve({ status: 'found', event: latest });
-      else resolve({ status: eose ? 'absent' : 'unknown' });
+      else resolve({ status: how === 'eose' ? 'absent' : how === 'closed' ? 'refused' : 'unknown' });
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => finish('fail'), timeoutMs);
     ws.onopen = () => ws.send(JSON.stringify(['REQ', subId, filter]));
     ws.onmessage = ev => {
       try {
@@ -126,21 +131,23 @@ function queryLatest(url: string, filter: { kinds?: number[]; authors?: string[]
         if (msg[0] === 'EVENT') {
           if (isValidEvent(msg[2], filter) && (!latest || msg[2].created_at > latest.created_at)) latest = msg[2];
         } else if (msg[0] === 'EOSE') {
-          finish(true);
+          finish('eose');
         } else if (msg[0] === 'CLOSED') {
-          finish(false);
+          finish('closed');
         }
       } catch { /* ignore */ }
     };
-    ws.onerror = () => finish(false);
-    ws.onclose = () => finish(false);
+    ws.onerror = () => finish('fail');
+    ws.onclose = () => finish('fail');
   });
 }
 
 /**
- * Query every relay and combine the answers. `found` wins (latest event);
- * otherwise `absent` needs at least one relay to have answered with EOSE;
- * otherwise the outcome is `unknown` and callers must not treat it as empty.
+ * Query every relay and combine the answers. `found` wins (latest event).
+ * `absent` needs at least two relays to have answered EOSE with no valid
+ * matching event and no relay to have timed out, errored or closed the
+ * socket; relays that sent CLOSED are excluded from both counts. Anything
+ * else is `unknown`, and callers must not treat it as empty.
  */
 async function fetchLatestFromAny(
   filter: { kinds?: number[]; authors?: string[]; limit?: number },
@@ -149,13 +156,15 @@ async function fetchLatestFromAny(
 ): Promise<RelayRead> {
   const results = await Promise.all(relays.map(r => queryLatest(r, filter, timeoutMs)));
   let latest: NostrEvent | null = null;
-  let anyAbsent = false;
+  let absentCount = 0;
+  let failed = false;
   for (const r of results) {
     if (r.status === 'found' && (!latest || r.event.created_at > latest.created_at)) latest = r.event;
-    else if (r.status === 'absent') anyAbsent = true;
+    else if (r.status === 'absent') absentCount++;
+    else if (r.status === 'unknown') failed = true;
   }
   if (latest) return { status: 'found', event: latest };
-  return { status: anyAbsent ? 'absent' : 'unknown' };
+  return { status: absentCount >= MIN_ABSENT_RELAYS && !failed ? 'absent' : 'unknown' };
 }
 
 // ── Follow (NIP-02 kind 3) ───────────────────────────────────────────────────
@@ -173,10 +182,11 @@ export type FollowResult =
  * Kind 3 replaces the whole list, so we only sign when we know what it holds:
  *   - found: append to the latest list, keeping every other tag and the
  *     content string (often legacy relay JSON) exactly as they were.
- *   - confirmed absent (a relay answered EOSE with no kind 3): start a fresh
- *     list with just this entry.
- *   - unknown (timeouts, socket errors, CLOSED/auth-required): sign and
- *     publish nothing, so a failed read can never wipe the real list.
+ *   - confirmed absent (at least two relays answered EOSE with no kind 3 and
+ *     none failed; CLOSED relays are ignored): start a fresh list with just
+ *     this entry.
+ *   - unknown (any timeout or socket error, too few answers, or CLOSED/
+ *     auth-required): sign and publish nothing, so a failed read can never wipe the real list.
  */
 export async function followUser(
   session: SignetSession,

@@ -145,16 +145,49 @@ assert.equal(res.status, 'followed', 'both relays completed with EOSE and no val
 assert.deepEqual(signed[0].tags, [['p', target]]);
 console.log('PASS events from another author or with a bad id/signature are ignored');
 
-// (d) EOSE with no event from a relay (others silent): new list created
+// (d) two relays EOSE with no event, no failures, one refusing: new list created
 reset();
-modes.set('wss://a.test', 'eose-empty'); modes.set('wss://b.test', 'silent-read'); modes.set('wss://c.test', 'error');
-res = await run(['wss://a.test', 'wss://b.test']);
+modes.set('wss://a.test', 'eose-empty'); modes.set('wss://b.test', 'eose-empty'); modes.set('wss://c.test', 'closed-auth');
+res = await run(['wss://a.test', 'wss://b.test', 'wss://c.test']);
 assert.equal(res.status, 'followed');
 assert.equal(signed.length, 1);
 assert.equal(signed[0].content, '');
 assert.deepEqual(signed[0].tags, [['p', target]]);
 assert(eventFrames >= 1);
-console.log('PASS confirmed absent: a new list is created with just this follow');
+console.log('PASS confirmed absent (2 EOSE, 1 CLOSED ignored): a new list is created with just this follow');
+
+// one EOSE-empty plus a timeout is not enough
+reset();
+modes.set('wss://a.test', 'eose-empty'); modes.set('wss://b.test', 'silent');
+res = await run(['wss://a.test', 'wss://b.test']);
+assert.equal(res.status, 'unreadable');
+assert.equal(signCalls + eventFrames, 0);
+console.log('PASS EOSE-empty plus a timeout is unknown: nothing published');
+
+// two EOSE-empty are overruled by a relay that errored
+reset();
+modes.set('wss://a.test', 'eose-empty'); modes.set('wss://b.test', 'eose-empty'); modes.set('wss://c.test', 'error');
+res = await run(['wss://a.test', 'wss://b.test', 'wss://c.test']);
+assert.equal(res.status, 'unreadable');
+assert.equal(signCalls + eventFrames, 0);
+console.log('PASS two EOSE-empty plus a socket error is unknown');
+
+// a single EOSE-empty with the rest refusing is not enough
+reset();
+modes.set('wss://a.test', 'eose-empty'); modes.set('wss://b.test', 'closed-auth'); modes.set('wss://c.test', 'closed-auth');
+res = await run(['wss://a.test', 'wss://b.test', 'wss://c.test']);
+assert.equal(res.status, 'unreadable');
+assert.equal(signCalls + eventFrames, 0);
+console.log('PASS a lone EOSE-empty with the others CLOSED is unknown');
+
+// found still wins over failures
+reset();
+modes.set('wss://a.test', 'event'); stored.set('wss://a.test', newer);
+modes.set('wss://b.test', 'silent'); modes.set('wss://c.test', 'closed-auth');
+res = await run(['wss://a.test', 'wss://b.test', 'wss://c.test']);
+assert.equal(res.status, 'followed');
+assert.deepEqual(signed[0].tags, [...existingTags, ['p', target]]);
+console.log('PASS found still wins when other relays time out or refuse');
 
 assert(sockets > 0);
 console.log('All follow-list safety checks passed');
