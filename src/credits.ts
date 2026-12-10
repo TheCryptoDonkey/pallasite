@@ -44,11 +44,11 @@ export const DEFAULT_RELAYS = [
   'wss://main.relay.gamestr.io',
   'wss://relay.trotters.cc',
   'wss://nos.lol',
-  // Gamestr.io reads scores from these four — keep them in the set so the
+  // Gamestr.io reads scores from these three — keep them in the set so the
   // in-game leaderboard and gamestr stay in sync. (Dropped nostr.wine, a
-  // paid relay that rejected our writes.)
+  // paid relay that rejected our writes, and relay.nostr.band, which no
+  // longer answers; see RETIRED_RELAYS in relays.ts.)
   'wss://relay.damus.io',
-  'wss://relay.nostr.band',
   'wss://relay.primal.net',
   'wss://relay.ditto.pub',
 ] as const;

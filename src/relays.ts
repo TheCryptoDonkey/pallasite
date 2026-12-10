@@ -20,6 +20,17 @@ interface RelayState {
   active: string[];
 }
 
+/**
+ * Relays that no longer answer. They are dropped from saved settings too: a
+ * relay that always fails keeps every follow-list read "unknown", so a player
+ * without a list could never start one.
+ */
+const RETIRED_RELAYS: ReadonlySet<string> = new Set(['wss://relay.nostr.band']);
+
+function isRetired(url: string): boolean {
+  return RETIRED_RELAYS.has(url.toLowerCase().replace(/\/+$/, ''));
+}
+
 function isWssUrl(s: string): boolean {
   return /^wss:\/\/[a-z0-9.\-]+(:\d+)?(\/[\w\-/.]*)?$/i.test(s);
 }
@@ -35,8 +46,8 @@ function load(): RelayState {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         const p = parsed as Partial<RelayState>;
-        const knownIn = Array.isArray(p.known) ? p.known.filter((s): s is string => typeof s === 'string' && isWssUrl(s)) : [];
-        const activeIn = Array.isArray(p.active) ? p.active.filter((s): s is string => typeof s === 'string' && isWssUrl(s)) : [];
+        const knownIn = Array.isArray(p.known) ? p.known.filter((s): s is string => typeof s === 'string' && isWssUrl(s) && !isRetired(s)) : [];
+        const activeIn = Array.isArray(p.active) ? p.active.filter((s): s is string => typeof s === 'string' && isWssUrl(s) && !isRetired(s)) : [];
         // Always merge in the defaults so a new bundled relay is discoverable
         const known = Array.from(new Set([...knownIn, ...DEFAULT_RELAYS]));
         const active = activeIn.filter(u => known.includes(u));
@@ -48,7 +59,7 @@ function load(): RelayState {
     if (legacy) {
       const parsed: unknown = JSON.parse(legacy);
       if (Array.isArray(parsed)) {
-        const cleaned = parsed.filter((s): s is string => typeof s === 'string' && isWssUrl(s));
+        const cleaned = parsed.filter((s): s is string => typeof s === 'string' && isWssUrl(s) && !isRetired(s));
         const known = Array.from(new Set([...cleaned, ...DEFAULT_RELAYS]));
         const state: RelayState = { known, active: cleaned.length > 0 ? cleaned : [...known] };
         save(state);

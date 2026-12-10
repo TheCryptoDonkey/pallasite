@@ -189,5 +189,25 @@ assert.equal(res.status, 'followed');
 assert.deepEqual(signed[0].tags, [...existingTags, ['p', target]]);
 console.log('PASS found still wins when other relays time out or refuse');
 
+// a relay that no longer answers is dropped from saved settings, or it would
+// keep every read of a player without a list "unknown" for good
+{
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+  store.set('pallasite:relays:v2', JSON.stringify({
+    known: ['wss://relay.nostr.band/', 'wss://nos.lol', 'wss://custom.example'],
+    active: ['wss://relay.nostr.band', 'wss://custom.example'],
+  }));
+  const { getActiveRelays, getKnownRelays } = await import('../src/relays.js');
+  assert.deepEqual([...getActiveRelays()], ['wss://custom.example']);
+  assert(!getKnownRelays().some(u => u.includes('nostr.band')));
+  assert(getKnownRelays().includes('wss://custom.example'));
+  console.log('PASS a retired relay is dropped from saved relay settings');
+}
+
 assert(sockets > 0);
 console.log('All follow-list safety checks passed');
