@@ -1,6 +1,6 @@
 {
   "name": "pallasite-desktop",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "description": "Electron / AppImage wrapper for Pallasite — bundles the built game + the controller-ws broker; the Lightning faucet stays remote.",
   "license": "MIT",
@@ -20,6 +20,6 @@
   "devDependencies": {
     "cross-env": "^7.0.3",
     "electron": "^33.2.0",
-    "electron-builder": "^25.1.8"
+    "electron-builder": "^26.18.1"
   }
 }
