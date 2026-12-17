@@ -1,7 +1,7 @@
 /**
  * Round trip for the game's QR codes: render with src/qr.ts (the encoder,
  * @forgesworn/qr) onto a recording canvas, rasterise it, and read it back
- * with jsQR, the decoder the scanner uses.
+ * with jsQR as an independent test reference.
  *
  * Run with `pnpm run test:qr`.
  */

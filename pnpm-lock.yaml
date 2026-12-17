@@ -9,17 +9,14 @@ importers:
   .:
     dependencies:
       '@forgesworn/qr':
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: 0.3.20
+        version: 0.3.20
       '@noble/curves':
         specifier: ^2.2.0
         version: 2.2.0
       '@noble/hashes':
         specifier: ^2.2.0
         version: 2.2.0
-      jsqr:
-        specifier: ^1.4.0
-        version: 1.4.0
       three:
         specifier: ^0.184.0
         version: 0.184.0
@@ -27,6 +24,9 @@ importers:
       '@types/three':
         specifier: ^0.184.1
         version: 0.184.1
+      jsqr:
+        specifier: ^1.4.0
+        version: 1.4.0
       playwright:
         specifier: ^1.48.0
         version: 1.60.0
@@ -363,8 +363,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@forgesworn/qr@0.1.0':
-    resolution: {integrity: sha512-uBBuRo+mkEmEtAy6vVkkdqtV/L3tR8oi7Ju5RJYZ08ql94NgdSX3eXnHwFy4Y/2r/U4t3G6Q6i3/HIe8Serf9A==}
+  '@forgesworn/qr@0.3.20':
+    resolution: {integrity: sha512-+ncz1w6CMcJGkA7+2yRKlkiSsg8DqnN468/7jBodUa8AHDbHaRO1NjFVulWnIkzAS+C0IoYrDP8qZGwAaj53kQ==}
     engines: {node: '>=22.13'}
 
   '@img/colour@1.1.0':
@@ -975,7 +975,7 @@ snapshots:
   '@esbuild/win32-x64@0.27.7':
     optional: true
 
-  '@forgesworn/qr@0.1.0': {}
+  '@forgesworn/qr@0.3.20': {}
 
   '@img/colour@1.1.0': {}
 

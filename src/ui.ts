@@ -1,3 +1,5 @@
+import { start as startQrCamera, type Camera as QrCamera } from '@forgesworn/qr/camera';
+import { decode as decodeQrPhoto } from '@forgesworn/qr';
 /**
  * UI overlays — title screen, game-over screen, sign-in panel.
  *
@@ -3902,7 +3904,7 @@ function renderControllerHomePage(state: GameState): void {
   // user. They type whatever, we strip on submit.
   codeInput.addEventListener('input', () => setError(null));
 
-  // ── QR scanner — works on every browser via jsQR (pure JS decoder).
+  // ── QR scanner with a local WASM or TypeScript worker.
   //    Live video on cameras that support getUserMedia, file-upload
   //    fallback (snap a photo, decode the image) where camera access
   //    is denied or unsupported.
@@ -3923,7 +3925,7 @@ function renderControllerHomePage(state: GameState): void {
   scanRow.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;';
   const scanBtn = el('button', { parent: scanRow, text: '📷  CAMERA' }) as HTMLButtonElement;
   scanBtn.style.cssText = 'flex:1;min-width:140px;background:rgba(184,144,255,0.18);border:2px solid rgba(184,144,255,0.6);color:#cbb6ff;border-radius:10px;padding:16px;font-size:1rem;letter-spacing:0.16em;font-weight:bold;cursor:pointer;font-family:ui-monospace,monospace;';
-  // File-upload fallback — picks/takes a photo, we decode with jsQR.
+  // Read a picked image locally if the camera is unavailable.
   // Works on every browser (including older iOS) and doesn't require
   // an always-on camera stream.
   const fileBtn = el('button', { parent: scanRow, text: '🖼  FILE' }) as HTMLButtonElement;
@@ -3944,26 +3946,12 @@ function renderControllerHomePage(state: GameState): void {
   const stopBtn = el('button', { parent: scanHost, text: 'CANCEL' }) as HTMLButtonElement;
   stopBtn.style.cssText = 'background:rgba(255,255,255,0.06);border:1px solid rgba(220,210,255,0.3);color:rgba(220,210,255,0.85);border-radius:8px;padding:10px 12px;font-size:0.85rem;letter-spacing:0.12em;cursor:pointer;font-family:ui-monospace,monospace;';
 
-  let stream: MediaStream | null = null;
-  let scanRaf: number | null = null;
-  let jsQRLib: typeof import('jsqr').default | null = null;
-
-  const loadJsQR = async (): Promise<typeof import('jsqr').default> => {
-    if (jsQRLib) return jsQRLib;
-    const mod = await import('jsqr');
-    jsQRLib = mod.default;
-    return jsQRLib;
-  };
-
+  let camera: QrCamera | undefined;
+  let hintTimer: ReturnType<typeof setTimeout> | undefined;
   const stopScan = (): void => {
-    if (scanRaf !== null) { cancelAnimationFrame(scanRaf); scanRaf = null; }
-    if (stream) { for (const t of stream.getTracks()) t.stop(); stream = null; }
-    // Belt-and-braces release the video element so iOS Safari doesn't
-    // keep the camera indicator hot — track.stop() is the contractual
-    // cure but iOS occasionally needs srcObject=null + pause() to
-    // actually drop the MediaStream reference.
-    try { video.pause(); } catch { /* ignore */ }
-    try { video.srcObject = null; } catch { /* ignore */ }
+    clearTimeout(hintTimer);
+    camera?.stop();
+    camera = undefined;
     scanHost.style.display = 'none';
     scanRow.style.display = 'flex';
     scanBtn.disabled = false;
@@ -3980,93 +3968,30 @@ function renderControllerHomePage(state: GameState): void {
     return true;
   };
 
-  const startCameraScan = async (): Promise<void> => {
+  const startCameraScan = (): void => {
     scanBtn.disabled = true;
     setError(null);
-    let jsQR: typeof import('jsqr').default;
-    try { jsQR = await loadJsQR(); } catch {
-      scanBtn.disabled = false;
-      setError('QR library failed to load — use FILE or type the code.');
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      scanBtn.disabled = false;
-      setError('This browser has no camera API — use FILE or type the code.');
-      return;
-    }
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-    } catch (err) {
-      scanBtn.disabled = false;
-      setError(err instanceof Error && err.name === 'NotAllowedError'
-        ? 'Camera permission denied — use FILE or type the code.'
-        : 'Could not open the camera — use FILE or type the code.');
-      return;
-    }
     scanRow.style.display = 'none';
     scanHost.style.display = 'flex';
-    video.srcObject = stream;
-    try { await video.play(); } catch { /* ignore */ }
-    // Downscale phone-camera frames to ~640px wide before running
-    // jsQR. Modern phones deliver 1080p+ video which decodes ~5x
-    // slower per frame than the 640px scale that gives reliable QR
-    // detection. Cuts per-tick CPU from ~80ms to ~16ms on a mid-range
-    // Android, which is the difference between "scans instantly" and
-    // "video is on but seems stuck".
-    const SCAN_TARGET_W = 640;
-    const canvas = document.createElement('canvas');
-    const cctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!cctx) return;
-    const scanStart = Date.now();
-    let lastStatusTick = scanStart;
-    const tick = (): void => {
-      if (!stream) return;
-      if (video.readyState >= 2 && video.videoWidth > 0) {
-        // Maintain aspect ratio so QRs near the frame edge aren't
-        // squished. Scale to target width; height follows.
-        const aspect = video.videoHeight / video.videoWidth;
-        const w = Math.min(SCAN_TARGET_W, video.videoWidth);
-        const h = Math.round(w * aspect);
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-        }
-        cctx.drawImage(video, 0, 0, w, h);
-        try {
-          const data = cctx.getImageData(0, 0, w, h);
-          // attemptBoth covers light-on-dark QRs (e.g. an inverted
-          // screen, a dark-mode browser rendering the QR) on top of
-          // the standard dark-on-light path. Roughly 2x per-frame
-          // cost vs dontInvert, but the downscale above absorbs it.
-          const found = jsQR(data.data, data.width, data.height, { inversionAttempts: 'attemptBoth' });
-          if (found && handleResult(found.data)) return;
-        } catch { /* keep scanning */ }
-      }
-      // After 8s of unsuccessful scanning, soften the status text to
-      // a hint pointing at the type-the-code fallback. Avoids the
-      // dead "Point at the QR" line lingering forever when the
-      // camera is on but the QR isn't readable.
-      const now = Date.now();
-      if (now - scanStart > 8_000 && now - lastStatusTick > 1_000) {
+    camera = startQrCamera(video, text => { handleResult(text); }, {
+      maxSide: 1024,
+      onStream() {
+        hintTimer = setTimeout(() => {
         scanStatus.textContent = 'Still scanning… if it won\'t latch, tap CANCEL and type the 8-character code below.';
         scanStatus.style.color = 'rgba(255,216,74,0.85)';
-        lastStatusTick = now;
-      }
-      scanRaf = requestAnimationFrame(tick);
-    };
-    tick();
+        }, 8000);
+      },
+      onError(err) {
+        stopScan();
+        setError(err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Camera permission denied — use FILE or type the code.'
+          : 'Could not open the camera — use FILE or type the code.');
+      },
+    });
   };
 
   const handleFile = async (file: File): Promise<void> => {
     setError(null);
-    let jsQR: typeof import('jsqr').default;
-    try { jsQR = await loadJsQR(); } catch {
-      setError('QR library failed to load.');
-      return;
-    }
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.src = url;
@@ -4085,8 +4010,8 @@ function renderControllerHomePage(state: GameState): void {
     let data: ImageData;
     try { data = cctx.getImageData(0, 0, canvas.width, canvas.height); }
     catch { setError('Could not read image data.'); return; }
-    const found = jsQR(data.data, data.width, data.height);
-    if (!found || !handleResult(found.data)) {
+    const found = decodeQrPhoto(data);
+    if (!found || !handleResult(found.text)) {
       setError('No QR code found in that photo — try again or type the code.');
     }
   };
@@ -9807,24 +9732,12 @@ function renderJoinPanel(parent: HTMLElement, coopLobby = false, deathmatchLobby
   fileInput.setAttribute('capture', 'environment');
   fileInput.style.display = 'none';
 
-  let stream: MediaStream | null = null;
-  let scanRaf: number | null = null;
-  let jsQRLib: typeof import('jsqr').default | null = null;
-
-  const loadJsQR = async (): Promise<typeof import('jsqr').default> => {
-    if (jsQRLib) return jsQRLib;
-    const mod = await import('jsqr');
-    jsQRLib = mod.default;
-    return jsQRLib;
-  };
-
+  let camera: QrCamera | undefined;
+  let hintTimer: ReturnType<typeof setTimeout> | undefined;
   const stopScan = (): void => {
-    if (scanRaf !== null) { cancelAnimationFrame(scanRaf); scanRaf = null; }
-    if (stream) { for (const t of stream.getTracks()) t.stop(); stream = null; }
-    // iOS Safari occasionally needs srcObject=null + pause() to drop the
-    // MediaStream and turn off the camera indicator.
-    try { video.pause(); } catch { /* ignore */ }
-    try { video.srcObject = null; } catch { /* ignore */ }
+    clearTimeout(hintTimer);
+    camera?.stop();
+    camera = undefined;
     scanHost.style.display = 'none';
     row.style.display = 'flex';
     scanBtn.disabled = false;
@@ -9842,78 +9755,31 @@ function renderJoinPanel(parent: HTMLElement, coopLobby = false, deathmatchLobby
     return true;
   };
 
-  const startCameraScan = async (): Promise<void> => {
+  const startCameraScan = (): void => {
     scanBtn.disabled = true;
     setError(null);
-    let jsQR: typeof import('jsqr').default;
-    try { jsQR = await loadJsQR(); } catch {
-      scanBtn.disabled = false;
-      setError('QR library failed to load — use FROM PHOTO or paste the link.');
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      scanBtn.disabled = false;
-      setError('This browser has no camera API — use FROM PHOTO or paste the link.');
-      return;
-    }
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
-        audio: false,
-      });
-    } catch (err) {
-      scanBtn.disabled = false;
-      setError(err instanceof Error && err.name === 'NotAllowedError'
-        ? 'Camera permission denied — use FROM PHOTO or paste the link.'
-        : 'Could not open the camera — use FROM PHOTO or paste the link.');
-      return;
-    }
     row.style.display = 'none';
     scanHost.style.display = 'flex';
-    video.srcObject = stream;
-    try { await video.play(); } catch { /* ignore */ }
-    const SCAN_TARGET_W = 640;
-    const canvas = document.createElement('canvas');
-    const cctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!cctx) return;
-    const scanStart = Date.now();
-    let lastStatusTick = scanStart;
-    const tick = (): void => {
-      if (!stream) return;
-      if (video.readyState >= 2 && video.videoWidth > 0) {
-        const aspect = video.videoHeight / video.videoWidth;
-        const w = Math.min(SCAN_TARGET_W, video.videoWidth);
-        const h = Math.round(w * aspect);
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
-        }
-        cctx.drawImage(video, 0, 0, w, h);
-        try {
-          const data = cctx.getImageData(0, 0, w, h);
-          const found = jsQR(data.data, data.width, data.height, { inversionAttempts: 'attemptBoth' });
-          if (found && onQrFound(found.data)) return;
-        } catch { /* keep scanning */ }
-      }
-      const now = Date.now();
-      if (now - scanStart > 8_000 && now - lastStatusTick > 1_000) {
+    camera = startQrCamera(video, text => { onQrFound(text); }, {
+      maxSide: 1024,
+      onStream() {
+        hintTimer = setTimeout(() => {
         scanStatus.textContent = 'Still scanning… if it will not latch, CANCEL and paste the link instead.';
         scanStatus.style.color = 'rgba(255,216,74,0.85)';
-        lastStatusTick = now;
-      }
-      scanRaf = requestAnimationFrame(tick);
-    };
-    tick();
+        }, 8000);
+      },
+      onError(err) {
+        stopScan();
+        setError(err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Camera permission denied — use FROM PHOTO or paste the link.'
+          : 'Could not open the camera — use FROM PHOTO or paste the link.');
+      },
+    });
   };
   scanBtn.addEventListener('click', () => { void startCameraScan(); });
 
   const handleFile = async (file: File): Promise<void> => {
     setError(null);
-    let jsQR: typeof import('jsqr').default;
-    try { jsQR = await loadJsQR(); } catch {
-      setError('QR library failed to load.');
-      return;
-    }
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.src = url;
@@ -9932,8 +9798,8 @@ function renderJoinPanel(parent: HTMLElement, coopLobby = false, deathmatchLobby
     let data: ImageData;
     try { data = cctx.getImageData(0, 0, canvas.width, canvas.height); }
     catch { setError('Could not read image data.'); return; }
-    const found = jsQR(data.data, data.width, data.height);
-    if (!found || !onQrFound(found.data)) {
+    const found = decodeQrPhoto(data);
+    if (!found || !onQrFound(found.text)) {
       setError('No usable invite QR found in that photo — try again or paste the link.');
     }
   };
