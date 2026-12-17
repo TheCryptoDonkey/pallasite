@@ -1,7 +1,7 @@
 {
   "name": "@thecryptodonkey/pallasite",
   "version": "0.1.0",
-  "description": "Pallasite \u2014 Shoot rocks. Climb the board. Free cosmic arcade Asteroids with Nostr leaderboards. Sign in with Nostr.",
+  "description": "Pallasite — Shoot rocks. Climb the board. Free cosmic arcade Asteroids with Nostr leaderboards. Sign in with Nostr.",
   "homepage": "https://pallasite.app/?p1",
   "type": "module",
   "packageManager": "pnpm@9.0.0",
@@ -50,10 +50,9 @@
     "test:qr": "tsx tools/check-qr.ts"
   },
   "dependencies": {
-    "@forgesworn/qr": "^0.1.0",
+    "@forgesworn/qr": "0.3.20",
     "@noble/curves": "^2.2.0",
     "@noble/hashes": "^2.2.0",
-    "jsqr": "^1.4.0",
     "three": "^0.184.0"
   },
   "devDependencies": {
@@ -62,7 +61,8 @@
     "sharp": "^0.34.5",
     "tsx": "^4.21.0",
     "typescript": "^5.7.0",
-    "vite": "^6.0.0"
+    "vite": "^6.0.0",
+    "jsqr": "^1.4.0"
   },
   "license": "MIT",
   "repository": {

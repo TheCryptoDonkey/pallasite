@@ -1,5 +1,4 @@
-// QR encoding for the game's own codes, from @forgesworn/qr. Encoder only:
-// the camera scanner still decodes with jsQR.
+// Pairing and invite codes use the same library as the scanner.
 import { drawCanvas, encode, toSvg } from '@forgesworn/qr';
 
 type Ecc = 'L' | 'M' | 'Q' | 'H';
